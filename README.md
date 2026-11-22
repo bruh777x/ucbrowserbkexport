@@ -47,7 +47,4 @@ g++ -std=c++20 -O2 -s -static \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     main.cpp manifest.o -o UCExport.exe \
     -lsqlite3 -lcomdlg32 -lshell32 -lole32 -lcomctl32 -lgdi32 -luser32
-
-```
-
 ```
