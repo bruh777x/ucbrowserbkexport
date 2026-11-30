@@ -14,12 +14,17 @@
 #include <shellapi.h>
 #include <commctrl.h>
 
+#ifndef EM_SETCUEBANNER
+#define EM_SETCUEBANNER 0x1501
+#endif
+
 #include <iostream>
 #include <fstream>
 #include <sstream>
 #include <vector>
 #include <string>
 #include <map>
+#include <unordered_set>
 #include <algorithm>
 #include <filesystem>
 #include <ctime>
@@ -96,6 +101,13 @@ std::string ToUtf8(const std::wstring& wide) {
     std::string res(sz, 0);
     WideCharToMultiByte(CP_UTF8, 0, wide.data(), (int)wide.size(), &res[0], sz, nullptr, nullptr);
     return res;
+}
+
+std::wstring TrimWide(const std::wstring& s) {
+    size_t start = s.find_first_not_of(L" \t\r\n");
+    if (start == std::wstring::npos) return L"";
+    size_t end = s.find_last_not_of(L" \t\r\n");
+    return s.substr(start, end - start + 1);
 }
 
 std::vector<uint8_t> ParseKeyString(const std::string& s) {
@@ -295,6 +307,8 @@ public:
     std::map<int64_t, UCFolderItem> folders;
     std::vector<BookmarkItem> bookmarks;
 
+    UCBookmarkParser() = default;
+
     explicit UCBookmarkParser(const fs::path& db_path) {
         sqlite3* db = nullptr;
         std::string utf8_path = ToUtf8(db_path.wstring());
@@ -378,7 +392,56 @@ public:
         sqlite3_close(db);
     }
 
-    void ExportHtml(const fs::path& out_path) {
+    // Merge unique bookmarks (deduplicated by URL) and folder structure from another parser
+    void MergeUniqueFrom(const UCBookmarkParser& other, std::unordered_set<std::string>& seen_urls, int64_t& next_fid) {
+        std::map<int64_t, int64_t> id_map;
+
+        auto resolve_folder = [&](auto& self, int64_t old_fid) -> int64_t {
+            if (id_map.count(old_fid)) return id_map[old_fid];
+            auto it = other.folders.find(old_fid);
+            if (it == other.folders.end()) return 0;
+
+            const auto& src_f = it->second;
+            int64_t mapped_parent = 0;
+            if (src_f.parent_id != 0 && src_f.parent_id != old_fid && other.folders.count(src_f.parent_id)) {
+                mapped_parent = self(self, src_f.parent_id);
+            }
+
+            // Reuse existing folder if one with the same title already exists under the same parent
+            for (const auto& [efid, ef] : folders) {
+                if (ef.parent_id == mapped_parent && ef.title == src_f.title) {
+                    id_map[old_fid] = efid;
+                    return efid;
+                }
+            }
+
+            int64_t new_id = next_fid++;
+            folders[new_id] = UCFolderItem{new_id, mapped_parent, src_f.title, src_f.created_time, src_f.modified_time, {}, {}};
+            if (mapped_parent != 0 && folders.count(mapped_parent)) {
+                folders[mapped_parent].children.push_back(new_id);
+            }
+            id_map[old_fid] = new_id;
+            return new_id;
+        };
+
+        for (const auto& bm : other.bookmarks) {
+            if (!seen_urls.insert(bm.url).second) continue;
+
+            BookmarkItem copy = bm;
+            if (other.folders.count(bm.parent_id)) {
+                int64_t new_pid = resolve_folder(resolve_folder, bm.parent_id);
+                copy.parent_id = new_pid;
+                copy.folder = folders[new_pid].title;
+                folders[new_pid].bookmarks.push_back(copy);
+            } else {
+                copy.parent_id = 0;
+                copy.folder = "Root";
+            }
+            bookmarks.push_back(copy);
+        }
+    }
+
+    void ExportHtml(const fs::path& out_path) const {
         std::ofstream f(out_path, std::ios::binary);
         f << "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n"
           << "<!-- This is an automatically generated file.\n"
@@ -397,7 +460,7 @@ public:
         }
 
         auto render_folder = [&](auto& self, int64_t fid, const std::string& indent) -> void {
-            const auto& fld = folders[fid];
+            const auto& fld = folders.at(fid);
             std::string add = (fld.created_time > 0 && fld.created_time < 2000000000000000LL)
                 ? " ADD_DATE=\"" + std::to_string(fld.created_time / 1000000LL) + "\"" : "";
             f << indent << "<DT><H3" << add << ">" << HtmlEscape(fld.title) << "</H3>\n";
@@ -419,7 +482,7 @@ public:
         f << "</DL><p>\n";
     }
 
-    void ExportJson(const fs::path& out_path) {
+    void ExportJson(const fs::path& out_path) const {
         std::ofstream f(out_path, std::ios::binary);
         f << "{\n"
           << "  \"total_bookmarks\": " << bookmarks.size() << ",\n"
@@ -453,7 +516,7 @@ public:
         f << "  ]\n}\n";
     }
 
-    void ExportCsv(const fs::path& out_path) {
+    void ExportCsv(const fs::path& out_path) const {
         std::ofstream f(out_path, std::ios::binary);
         f << "\xEF\xBB\xBFid,folder,title,url,created_iso,modified_iso\r\n";
         for (const auto& b : bookmarks) {
@@ -466,7 +529,7 @@ public:
         }
     }
 
-    void ExportTxt(const fs::path& out_path) {
+    void ExportTxt(const fs::path& out_path) const {
         std::ofstream f(out_path, std::ios::binary);
         for (const auto& b : bookmarks) {
             f << b.url << "\t" << b.title << "\n";
@@ -474,7 +537,45 @@ public:
     }
 };
 
-DecryptResult DecryptFile(const fs::path& src_path, fs::path out_dir = "", const std::vector<uint8_t>& custom_key = {}, bool is_single = true, uint32_t formats = FMT_ALL) {
+std::vector<std::pair<std::string, std::string>> ExportMasterFiles(
+    const UCBookmarkParser& master,
+    const fs::path& out_dir,
+    uint32_t formats
+) {
+    fs::create_directories(out_dir);
+    std::vector<std::pair<std::string, std::string>> saved;
+    if (formats & FMT_HTML) {
+        fs::path p = out_dir / "bookmarks.html";
+        master.ExportHtml(p);
+        saved.push_back({"Master HTML", ToUtf8(p.wstring())});
+    }
+    if (formats & FMT_JSON) {
+        fs::path p = out_dir / "bookmarks.json";
+        master.ExportJson(p);
+        saved.push_back({"Master JSON", ToUtf8(p.wstring())});
+    }
+    if (formats & FMT_CSV) {
+        fs::path p = out_dir / "bookmarks.csv";
+        master.ExportCsv(p);
+        saved.push_back({"Master CSV", ToUtf8(p.wstring())});
+    }
+    if (formats & FMT_TXT) {
+        fs::path p = out_dir / "bookmarks.txt";
+        master.ExportTxt(p);
+        saved.push_back({"Master TXT", ToUtf8(p.wstring())});
+    }
+    return saved;
+}
+
+DecryptResult DecryptFile(
+    const fs::path& src_path,
+    fs::path out_dir = "",
+    const std::vector<uint8_t>& custom_key = {},
+    uint32_t formats = FMT_ALL,
+    UCBookmarkParser* master_out = nullptr,
+    std::unordered_set<std::string>* seen_urls = nullptr,
+    int64_t* next_master_fid = nullptr
+) {
     if (!fs::exists(src_path))
         throw std::runtime_error("Input file not found: " + ToUtf8(src_path.wstring()));
 
@@ -513,33 +614,29 @@ DecryptResult DecryptFile(const fs::path& src_path, fs::path out_dir = "", const
             if (!fld.bookmarks.empty()) res.non_empty_folders[fid] = fld.title;
         }
 
-        std::string lower_base = base_name;
-        std::transform(lower_base.begin(), lower_base.end(), lower_base.begin(), ::tolower);
-        bool also_std = is_single || lower_base == "ucbook" || lower_base == "bookmarks";
+        if (master_out && seen_urls && next_master_fid) {
+            master_out->MergeUniqueFrom(parser, *seen_urls, *next_master_fid);
+        }
 
         if (formats & FMT_HTML) {
             fs::path p = out_dir / (base_name + "_bookmarks.html");
             parser.ExportHtml(p);
             res.saved_files.push_back({"HTML", ToUtf8(p.wstring())});
-            if (also_std) parser.ExportHtml(out_dir / "bookmarks.html");
         }
         if (formats & FMT_JSON) {
             fs::path p = out_dir / (base_name + "_bookmarks.json");
             parser.ExportJson(p);
             res.saved_files.push_back({"JSON", ToUtf8(p.wstring())});
-            if (also_std) parser.ExportJson(out_dir / "bookmarks.json");
         }
         if (formats & FMT_CSV) {
             fs::path p = out_dir / (base_name + "_bookmarks.csv");
             parser.ExportCsv(p);
             res.saved_files.push_back({"CSV", ToUtf8(p.wstring())});
-            if (also_std) parser.ExportCsv(out_dir / "bookmarks.csv");
         }
         if (formats & FMT_TXT) {
             fs::path p = out_dir / (base_name + "_bookmarks.txt");
             parser.ExportTxt(p);
             res.saved_files.push_back({"TXT", ToUtf8(p.wstring())});
-            if (also_std) parser.ExportTxt(out_dir / "bookmarks.txt");
         }
         if (keep_sqlite) {
             res.saved_files.push_back({"SQLite", ToUtf8(sqlite_path.wstring())});
@@ -566,9 +663,14 @@ DecryptResult DecryptFile(const fs::path& src_path, fs::path out_dir = "", const
 #define IDC_CHK_SQLITE   108
 #define IDC_LOG_EDIT     109
 #define IDC_DECRYPT_BTN  110
+#define IDC_OUT_EDIT     111
+#define IDC_BROWSE_OUT   112
+#define IDC_CLEAR_OUT    113
+#define IDC_CHK_MASTER   114
 
 static HWND g_hTitle, g_hSub, g_hGrpFile, g_hPathEdit, g_hBtnFile, g_hBtnDir;
-static HWND g_hGrpFmt, g_hChkHtml, g_hChkCsv, g_hChkJson, g_hChkTxt, g_hChkSqlite;
+static HWND g_hGrpOut, g_hOutDirEdit, g_hBtnOutDir, g_hBtnOutClear;
+static HWND g_hGrpFmt, g_hChkHtml, g_hChkCsv, g_hChkJson, g_hChkTxt, g_hChkSqlite, g_hChkMaster;
 static HWND g_hGrpLog, g_hLogEdit, g_hBtnDecrypt;
 static HFONT g_hFontNormal, g_hFontTitle, g_hFontBold, g_hFontMono;
 
@@ -584,32 +686,45 @@ void LayoutControls(int cw, int ch) {
     int margin = 18;
     int grpW = cw - (margin * 2);
     if (grpW < 400) grpW = 400;
+    int gap = 8;
+    int innerMargin = 12;
+    int editX = margin + innerMargin;
 
     MoveWindow(g_hTitle, margin, 14, grpW, 28, TRUE);
     MoveWindow(g_hSub, margin, 44, grpW, 20, TRUE);
 
-    // File / Folder Group
+    // Source File / Folder Group
     MoveWindow(g_hGrpFile, margin, 72, grpW, 64, TRUE);
     int btnFileW = 115;
     int btnDirW  = 128;
-    int gap      = 8;
-    int innerMargin = 12;
     int btnDirX  = margin + grpW - innerMargin - btnDirW;
     int btnFileX = btnDirX - gap - btnFileW;
-    int editX    = margin + innerMargin;
     int editW    = btnFileX - gap - editX;
 
     MoveWindow(g_hPathEdit, editX, 96, editW, 26, TRUE);
     MoveWindow(g_hBtnFile, btnFileX, 95, btnFileW, 28, TRUE);
     MoveWindow(g_hBtnDir, btnDirX, 95, btnDirW, 28, TRUE);
 
-    // Export Formats Group
-    MoveWindow(g_hGrpFmt, margin, 144, grpW, 56, TRUE);
-    MoveWindow(g_hChkHtml,   editX,       166, 145, 22, TRUE);
-    MoveWindow(g_hChkCsv,    editX + 150, 166, 110, 22, TRUE);
-    MoveWindow(g_hChkJson,   editX + 265, 166, 75,  22, TRUE);
-    MoveWindow(g_hChkTxt,    editX + 345, 166, 110, 22, TRUE);
-    MoveWindow(g_hChkSqlite, editX + 460, 166, 175, 22, TRUE);
+    // Output Folder Group
+    MoveWindow(g_hGrpOut, margin, 144, grpW, 64, TRUE);
+    int btnClearW = 75;
+    int btnOutW   = 115;
+    int btnClearX = margin + grpW - innerMargin - btnClearW;
+    int btnOutX   = btnClearX - gap - btnOutW;
+    int outEditW  = btnOutX - gap - editX;
+
+    MoveWindow(g_hOutDirEdit,  editX,     168, outEditW,  26, TRUE);
+    MoveWindow(g_hBtnOutDir,   btnOutX,   167, btnOutW,   28, TRUE);
+    MoveWindow(g_hBtnOutClear, btnClearX, 167, btnClearW, 28, TRUE);
+
+    // Export Formats & Options Group
+    MoveWindow(g_hGrpFmt, margin, 216, grpW, 84, TRUE);
+    MoveWindow(g_hChkHtml,   editX,       238, 145, 22, TRUE);
+    MoveWindow(g_hChkCsv,    editX + 150, 238, 110, 22, TRUE);
+    MoveWindow(g_hChkJson,   editX + 265, 238, 75,  22, TRUE);
+    MoveWindow(g_hChkTxt,    editX + 345, 238, 110, 22, TRUE);
+    MoveWindow(g_hChkSqlite, editX + 460, 238, 175, 22, TRUE);
+    MoveWindow(g_hChkMaster, editX,       266, grpW - (innerMargin * 2), 22, TRUE);
 
     // Action Button at Bottom Right
     int btnDecW = 225, btnDecH = 36;
@@ -618,7 +733,7 @@ void LayoutControls(int cw, int ch) {
     MoveWindow(g_hBtnDecrypt, btnDecX, btnDecY, btnDecW, btnDecH, TRUE);
 
     // Log Output Group fills remaining vertical space
-    int logGrpY = 208;
+    int logGrpY = 308;
     int logGrpH = btnDecY - 12 - logGrpY;
     if (logGrpH < 100) logGrpH = 100;
     MoveWindow(g_hGrpLog, margin, logGrpY, grpW, logGrpH, TRUE);
@@ -630,12 +745,16 @@ void LayoutControls(int cw, int ch) {
 void RunGuiDecrypt(HWND hwnd) {
     wchar_t pathBuf[MAX_PATH * 2] = {0};
     GetWindowTextW(g_hPathEdit, pathBuf, MAX_PATH * 2);
-    fs::path target(pathBuf);
+    fs::path target(TrimWide(pathBuf));
 
     if (target.empty() || !fs::exists(target)) {
         MessageBoxW(hwnd, L"Please select a valid source file or folder (or drag and drop a .db file onto the window).", L"Error", MB_OK | MB_ICONERROR);
         return;
     }
+
+    wchar_t outBuf[MAX_PATH * 2] = {0};
+    GetWindowTextW(g_hOutDirEdit, outBuf, MAX_PATH * 2);
+    fs::path custom_out_dir(TrimWide(outBuf));
 
     uint32_t fmt = FMT_NONE;
     if (SendMessageW(g_hChkHtml, BM_GETCHECK, 0, 0) == BST_CHECKED)   fmt |= FMT_HTML;
@@ -644,12 +763,18 @@ void RunGuiDecrypt(HWND hwnd) {
     if (SendMessageW(g_hChkTxt, BM_GETCHECK, 0, 0) == BST_CHECKED)    fmt |= FMT_TXT;
     if (SendMessageW(g_hChkSqlite, BM_GETCHECK, 0, 0) == BST_CHECKED) fmt |= FMT_SQLITE;
 
+    bool create_master = (SendMessageW(g_hChkMaster, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
     if (fmt == FMT_NONE) {
         MessageBoxW(hwnd, L"Please check at least one export format.", L"No Format Selected", MB_OK | MB_ICONWARNING);
         return;
     }
 
     SetWindowTextW(g_hLogEdit, L"");
+    if (!custom_out_dir.empty()) {
+        AppendGuiLog(L"Output folder: " + custom_out_dir.wstring() + L"\r\n");
+    }
+
     std::vector<fs::path> db_files;
 
     if (fs::is_directory(target)) {
@@ -671,10 +796,22 @@ void RunGuiDecrypt(HWND hwnd) {
     int total_bms = 0;
     std::wstring error_messages;
 
+    UCBookmarkParser master_parser;
+    std::unordered_set<std::string> seen_urls;
+    int64_t next_master_fid = 1;
+
     for (const auto& fpath : db_files) {
         AppendGuiLog(L"[*] Processing: " + fpath.filename().wstring() + L" (" + std::to_wstring(fs::file_size(fpath)) + L" bytes)...");
         try {
-            auto res = DecryptFile(fpath, "", {}, db_files.size() == 1, fmt);
+            auto res = DecryptFile(
+                fpath,
+                custom_out_dir,
+                {},
+                fmt,
+                create_master ? &master_parser : nullptr,
+                create_master ? &seen_urls : nullptr,
+                create_master ? &next_master_fid : nullptr
+            );
             AppendGuiLog(L"    [+] SUCCESS! Key: " + ToWide(res.key));
             AppendGuiLog(L"    [+] Bookmarks: " + std::to_wstring(res.total_bookmarks) + L" | Folders: " + std::to_wstring(res.total_folders));
             for (const auto& [fid, fname] : res.non_empty_folders) {
@@ -693,6 +830,26 @@ void RunGuiDecrypt(HWND hwnd) {
         }
     }
 
+    if (create_master && success_count > 0 && !master_parser.bookmarks.empty()) {
+        fs::path master_dir = custom_out_dir.empty()
+            ? (fs::is_directory(target) ? fs::absolute(target) : fs::absolute(target).parent_path())
+            : custom_out_dir;
+        try {
+            auto master_files = ExportMasterFiles(master_parser, master_dir, fmt);
+            if (!master_files.empty()) {
+                AppendGuiLog(L"[*] Master bookmarks (" + std::to_wstring(master_parser.bookmarks.size()) + L" unique):");
+                for (const auto& [f_name, f_path] : master_files) {
+                    AppendGuiLog(L"    [+] Saved " + ToWide(f_name) + L": " + fs::path(ToWide(f_path)).filename().wstring());
+                }
+                AppendGuiLog(L"");
+            }
+        } catch (const std::exception& ex) {
+            std::wstring err = L"Master export: " + ToWide(ex.what());
+            AppendGuiLog(L"    [-] ERROR on " + err + L"\r\n");
+            error_messages += L"• " + err + L"\n";
+        }
+    }
+
     AppendGuiLog(L"All operations finished: " + std::to_wstring(success_count) + L"/" + std::to_wstring(db_files.size()) + L" databases decrypted successfully!");
     AppendGuiLog(L"Total bookmarks exported across all files: " + std::to_wstring(total_bms));
 
@@ -702,6 +859,9 @@ void RunGuiDecrypt(HWND hwnd) {
     } else {
         std::wstring summary = L"Processed " + std::to_wstring(success_count) + L"/" + std::to_wstring(db_files.size()) +
                                L" database(s).\nTotal bookmarks exported: " + std::to_wstring(total_bms);
+        if (create_master && !master_parser.bookmarks.empty()) {
+            summary += L"\nMaster unique bookmarks: " + std::to_wstring(master_parser.bookmarks.size());
+        }
         MessageBoxW(hwnd, summary.c_str(), L"Done", MB_OK | MB_ICONINFORMATION);
     }
 }
@@ -720,7 +880,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hSub = CreateWindowW(L"STATIC", L"Export your UC Browser Mobile bookmarks (.db) to importable formats.", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
             SendMessageW(g_hSub, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
-            // File Selection Group
+            // Source File Selection Group
             g_hGrpFile = CreateWindowW(L"BUTTON", L"Select File or Folder (or Drag && Drop)", WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
             SendMessageW(g_hGrpFile, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
@@ -733,8 +893,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hBtnDir = CreateWindowW(L"BUTTON", L"Browse Folder...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd, (HMENU)IDC_BROWSE_DIR, nullptr, nullptr);
             SendMessageW(g_hBtnDir, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
-            // Export Formats Group
-            g_hGrpFmt = CreateWindowW(L"BUTTON", L"Export Formats", WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
+            // Output Folder Group
+            g_hGrpOut = CreateWindowW(L"BUTTON", L"Output Folder (Optional - defaults to source file location)", WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
+            SendMessageW(g_hGrpOut, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
+
+            g_hOutDirEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, (HMENU)IDC_OUT_EDIT, nullptr, nullptr);
+            SendMessageW(g_hOutDirEdit, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
+            SendMessageW(g_hOutDirEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"Same as source file (default)");
+
+            g_hBtnOutDir = CreateWindowW(L"BUTTON", L"Browse...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd, (HMENU)IDC_BROWSE_OUT, nullptr, nullptr);
+            SendMessageW(g_hBtnOutDir, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
+
+            g_hBtnOutClear = CreateWindowW(L"BUTTON", L"Reset", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd, (HMENU)IDC_CLEAR_OUT, nullptr, nullptr);
+            SendMessageW(g_hBtnOutClear, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
+
+            // Export Formats & Options Group (all unchecked by default)
+            g_hGrpFmt = CreateWindowW(L"BUTTON", L"Export Formats && Options", WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
             SendMessageW(g_hGrpFmt, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
             g_hChkHtml   = CreateWindowW(L"BUTTON", L"HTML (Browsers)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd, (HMENU)IDC_CHK_HTML, nullptr, nullptr);
@@ -742,10 +916,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hChkJson   = CreateWindowW(L"BUTTON", L"JSON", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd, (HMENU)IDC_CHK_JSON, nullptr, nullptr);
             g_hChkTxt    = CreateWindowW(L"BUTTON", L"Text (URLs)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd, (HMENU)IDC_CHK_TXT, nullptr, nullptr);
             g_hChkSqlite = CreateWindowW(L"BUTTON", L"Raw SQLite (.sqlite)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd, (HMENU)IDC_CHK_SQLITE, nullptr, nullptr);
+            g_hChkMaster = CreateWindowW(L"BUTTON", L"Create master bookmarks.* file (all unique bookmarks)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd, (HMENU)IDC_CHK_MASTER, nullptr, nullptr);
 
-            for (HWND hChk : {g_hChkHtml, g_hChkCsv, g_hChkJson, g_hChkTxt, g_hChkSqlite}) {
+            for (HWND hChk : {g_hChkHtml, g_hChkCsv, g_hChkJson, g_hChkTxt, g_hChkSqlite, g_hChkMaster}) {
                 SendMessageW(hChk, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
-                SendMessageW(hChk, BM_SETCHECK, BST_CHECKED, 0);
+                SendMessageW(hChk, BM_SETCHECK, BST_UNCHECKED, 0);
             }
 
             // Output & Stats Group
@@ -780,7 +955,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_GETMINMAXINFO: {
             MINMAXINFO* mmi = (MINMAXINFO*)lParam;
             mmi->ptMinTrackSize.x = 700;
-            mmi->ptMinTrackSize.y = 520;
+            mmi->ptMinTrackSize.y = 600;
             return 0;
         }
 
@@ -826,6 +1001,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     break;
                 }
+                case IDC_BROWSE_OUT: {
+                    BROWSEINFOW bi = {0};
+                    bi.hwndOwner = hwnd;
+                    bi.lpszTitle = L"Select Output Folder";
+                    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+                    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+                    if (pidl) {
+                        wchar_t dirBuf[MAX_PATH] = {0};
+                        if (SHGetPathFromIDListW(pidl, dirBuf)) SetWindowTextW(g_hOutDirEdit, dirBuf);
+                        CoTaskMemFree(pidl);
+                    }
+                    break;
+                }
+                case IDC_CLEAR_OUT:
+                    SetWindowTextW(g_hOutDirEdit, L"");
+                    break;
                 case IDC_DECRYPT_BTN:
                     RunGuiDecrypt(hwnd);
                     break;
@@ -859,11 +1050,10 @@ int LaunchGui() {
     wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
     RegisterClassExW(&wc);
 
-    // WS_OVERLAPPEDWINDOW enables Resizing + Maximize Button
     HWND hwnd = CreateWindowExW(
         0, L"UCExporterWnd", L"UC Browser Bookmark Export",
         WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 750, 620,
+        CW_USEDEFAULT, CW_USEDEFAULT, 750, 680,
         nullptr, nullptr, wc.hInstance, nullptr
     );
 
@@ -896,11 +1086,9 @@ uint32_t ParseFormatsArg(const std::string& arg) {
 }
 
 int main(int argc, char* argv[]) {
-    // Check if launched from Explorer (double-click or drag-and-drop onto EXE) vs Terminal
     DWORD procList[2];
     bool launched_from_explorer = (GetConsoleProcessList(procList, 2) <= 1);
 
-    // 1. No arguments (e.g. double-clicked EXE or ran `UCExporter.exe` with no args): ALWAYS open GUI
     if (argc == 1) {
         return LaunchGui();
     }
@@ -908,15 +1096,17 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> inputs;
     std::string out_dir, key_arg, fmt_arg;
     bool force_gui = false;
+    bool create_master = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "-o" || a == "--output-dir") && i + 1 < argc) out_dir = argv[++i];
         else if ((a == "-k" || a == "--key") && i + 1 < argc) key_arg = argv[++i];
         else if ((a == "-f" || a == "--formats") && i + 1 < argc) fmt_arg = argv[++i];
+        else if (a == "-m" || a == "--master") create_master = true;
         else if (a == "--gui") force_gui = true;
         else if (a == "-h" || a == "--help") {
-            std::cout << "Usage: UCExporter [inputs...] [-o OUTPUT_DIR] [-f html,json,csv,txt,sqlite] [-k KEY] [--gui]\n";
+            std::cout << "Usage: UCExporter [inputs...] [-o OUTPUT_DIR] [-f html,json,csv,txt,sqlite] [-k KEY] [-m|--master] [--gui]\n";
             return 0;
         } else {
             inputs.push_back(a);
@@ -927,7 +1117,6 @@ int main(int argc, char* argv[]) {
         return LaunchGui();
     }
 
-    // If user dragged a file onto UCExporter.exe in Explorer, hide the flashing console
     if (launched_from_explorer) {
         FreeConsole();
     }
@@ -963,13 +1152,25 @@ int main(int argc, char* argv[]) {
     }
 
     int success_count = 0, total_bms = 0;
+    UCBookmarkParser master_parser;
+    std::unordered_set<std::string> seen_urls;
+    int64_t next_master_fid = 1;
+
     for (const auto& fpath : files) {
         if (!launched_from_explorer) {
             std::cout << "\n==================================================\n";
             std::cout << "[*] Reading: " << fpath.string() << " (" << fs::file_size(fpath) << " bytes)\n";
         }
         try {
-            auto res = DecryptFile(fpath, out_dir, custom_key, files.size() == 1, formats);
+            auto res = DecryptFile(
+                fpath,
+                out_dir,
+                custom_key,
+                formats,
+                create_master ? &master_parser : nullptr,
+                create_master ? &seen_urls : nullptr,
+                create_master ? &next_master_fid : nullptr
+            );
             if (!launched_from_explorer) {
                 std::cout << "[+] Successfully decrypted M9 container using key: " << res.key << "\n";
                 std::cout << "[+] Discovered " << res.total_folders << " folders, " << res.total_bookmarks << " bookmarks:\n";
@@ -989,20 +1190,33 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    if (create_master && success_count > 0 && !master_parser.bookmarks.empty()) {
+        fs::path master_dir = out_dir.empty() ? fs::absolute(files[0]).parent_path() : fs::path(out_dir);
+        try {
+            auto master_files = ExportMasterFiles(master_parser, master_dir, formats);
+            if (!launched_from_explorer) {
+                for (const auto& [f_type, f_path] : master_files)
+                    std::cout << "[+] Exported " << f_type << ": " << f_path << "\n";
+            }
+        } catch (const std::exception& ex) {
+            std::string err = std::string("Master export: ") + ex.what();
+            if (!launched_from_explorer) std::cerr << "[-] ERROR on " << err << "\n";
+            error_accumulator += L"• " + ToWide(err) + L"\n";
+        }
+    }
+
     if (!launched_from_explorer) {
         std::cout << "\n==================================================\n";
         std::cout << "[*] Finished: " << success_count << "/" << files.size() << " databases decrypted successfully.\n";
         std::cout << "[*] Total bookmarks exported: " << total_bms << "\n";
     }
 
-    // Pop up native error box if any file failed
     if (!error_accumulator.empty()) {
         std::wstring errMsg = L"Errors occurred while processing:\n\n" + error_accumulator;
         MessageBoxW(nullptr, errMsg.c_str(), L"UC Exporter - Error", MB_OK | MB_ICONERROR);
         return 1;
     }
 
-    // If a file/folder was dragged directly onto the .exe in Explorer, show completion popup
     if (launched_from_explorer) {
         std::wstring doneMsg = L"Directly exported " + std::to_wstring(success_count) + L"/" + std::to_wstring(files.size()) +
                                L" database(s)!\nTotal bookmarks exported: " + std::to_wstring(total_bms);
